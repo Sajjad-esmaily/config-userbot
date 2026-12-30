@@ -15,7 +15,8 @@ Environment variables:
   COLLECT_SECRET     shared secret, same as the Worker's COLLECT_SECRET
   BOT_USERNAME       fallback only: if COLLECT_URL is empty, configs are
                      sent to this bot in Telegram private chat instead
-  SOURCE_CHATS       optional comma-separated chat usernames/IDs to watch;
+  SOURCE_CHATS       optional comma-separated chat usernames or numeric
+                     IDs (for private groups without a username) to watch;
                      empty = every chat the account is in
 """
 
@@ -42,7 +43,12 @@ SESSION_STRING = os.environ["SESSION_STRING"]
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "")
 COLLECT_URL = os.environ.get("COLLECT_URL", "")
 COLLECT_SECRET = os.environ.get("COLLECT_SECRET", "")
-SOURCE_CHATS = [c.strip() for c in os.environ.get("SOURCE_CHATS", "").split(",") if c.strip()]
+def _chat_ref(value: str):
+    value = value.strip()
+    return int(value) if value.lstrip("-").isdigit() else value
+
+
+SOURCE_CHATS = [_chat_ref(c) for c in os.environ.get("SOURCE_CHATS", "").split(",") if c.strip()]
 
 CONFIG_RE = re.compile(
     r"(?:vmess|vless|trojan|ss|ssr|hysteria2|hy2|tuic)://[^\s<>()\[\]{}|\"'`]+",
