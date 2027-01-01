@@ -33,7 +33,7 @@ import os
 import base64
 import json
 import re
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
@@ -72,6 +72,71 @@ def extract_configs(text: str) -> list[str]:
         if cfg not in found:
             found.append(cfg)
     return found
+
+
+def _npvs_value(value):
+    """Decode a NapsternetV 'npvs1:<base64>' field; pass plain values through."""
+    if isinstance(value, str) and value.startswith("npvs1:"):
+        payload = value[6:]
+        payload += "=" * (-len(payload) % 4)
+        return base64.b64decode(payload).decode("utf-8", "ignore")
+    return value
+
+
+def extract_npvs_configs(data: bytes) -> list[str]:
+    """Extract V2Ray links from a plain (NPVO1) NapsternetV .npvs file.
+
+    Encrypted .npvs files have no readable JSON and return [] so the
+    caller simply skips them.
+    """
+    try:
+        text = data.decode("utf-8")
+        if text.startswith("NPVO1"):
+            text = text.split("\n", 1)[1]
+        doc = json.loads(text)
+    except Exception:
+        return []
+    links: list[str] = []
+    for entry in doc.get("configs", []):
+        profile = entry.get("v2rayProfile") or {}
+        get = lambda key, default="": _npvs_value(profile.get(key, default))
+        server, port = get("server"), get("serverPort")
+        password = get("password")
+        if not server or not port or not password:
+            continue
+        config_type = profile.get("configType")
+        network = get("network", "tcp") or "tcp"
+        params: dict[str, str] = {}
+        if network != "tcp" or get("headerType") not in ("", "none"):
+            params["type"] = network
+        if get("headerType") and get("headerType") != "none":
+            params["headerType"] = get("headerType")
+        if get("host"):
+            params["host"] = get("host")
+        if get("path"):
+            params["path"] = get("path")
+        if get("sni"):
+            params["sni"] = get("sni")
+            params["security"] = "tls"
+        query = ("?" + urlencode(params, quote_via=quote)) if params else ""
+        if config_type == 5:  # VLESS
+            params = {"encryption": get("method", "none") or "none", **params}
+            query = "?" + urlencode(params, quote_via=quote)
+            links.append(f"vless://{password}@{server}:{port}{query}")
+        elif config_type == 6:  # Trojan
+            links.append(f"trojan://{quote(str(password), safe='')}@{server}:{port}{query}")
+        elif config_type == 3:  # Shadowsocks
+            userinfo = base64.b64encode(
+                f"{get('method', 'aes-256-gcm')}:{password}".encode()).decode()
+            links.append(f"ss://{userinfo}@{server}:{port}")
+        elif config_type == 1:  # VMess
+            vmess = {"v": "2", "ps": "", "add": server, "port": str(port),
+                     "id": password, "aid": "0", "scy": get("method", "auto") or "auto",
+                     "net": network, "type": get("headerType", "none") or "none",
+                     "host": get("host"), "path": get("path"),
+                     "tls": "tls" if get("sni") else "", "sni": get("sni")}
+            links.append("vmess://" + base64.b64encode(json.dumps(vmess).encode()).decode())
+    return links
 
 
 PING_TEST = os.environ.get("PING_TEST", "1") != "0"
@@ -179,7 +244,25 @@ async def main() -> None:
     async def handler(event: events.NewMessage.Event) -> None:
         if event.out:  # never react to our own messages
             return
-        for cfg in extract_configs(event.raw_text):
+        configs = extract_configs(event.raw_text)
+        # NapsternetV file: extract plain NPVO1 configs, skip encrypted ones.
+        document = getattr(event.message, "document", None)
+        file_name = ""
+        if document is not None:
+            for attr in document.attributes:
+                file_name = getattr(attr, "file_name", "") or file_name
+        if file_name.lower().endswith((".npvs", ".npvst")) and document.size <= 1024 * 1024:
+            try:
+                data = await event.message.download_media(file=bytes)
+                extracted = extract_npvs_configs(data or b"")
+                if extracted:
+                    logger.info("Extracted %s config(s) from %s", len(extracted), file_name)
+                    configs += extracted
+                else:
+                    logger.info("Skipped encrypted/unreadable Napsternet file %s", file_name)
+            except Exception:
+                logger.exception("Could not read Napsternet file %s", file_name)
+        for cfg in configs:
             if cfg in seen:
                 continue
             seen.add(cfg)
